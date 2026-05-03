@@ -28,6 +28,10 @@ import {
   registerNextShimsInProcess,
   withNextShimsEnv,
 } from "./utils/next-shims.js";
+import {
+  probeTunnelReachability,
+  TUNNEL_HEALTH_PROBE_TIMEOUT_MS,
+} from "./utils/tunnel-health.js";
 import { notifyIfUpdateAvailable } from "./utils/update-check.js";
 const program = new Command();
 
@@ -302,6 +306,19 @@ async function startTunnel(
         clearTimeout(setupTimeout);
         console.log(chalk.green.bold(`✓ Tunnel established: ${url}/mcp`));
         resolve({ url, subdomain: extractedSubdomain, process: proc });
+
+        // Verify reachability without blocking the resolve. Logs a warning if
+        // the public edge does not respond — gives users an actionable signal
+        // when the URL is logged but the tunnel is not actually serving.
+        probeTunnelReachability(url).then((reachable) => {
+          if (!reachable) {
+            console.warn(
+              chalk.yellow(
+                `Warning: tunnel ${url} did not respond to HEAD within ${TUNNEL_HEALTH_PROBE_TIMEOUT_MS}ms`
+              )
+            );
+          }
+        });
       }
     });
 

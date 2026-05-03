@@ -64,11 +64,16 @@ export function setServerPort(port: number) {
 export function getTunnelStatus(): {
   url: string | null;
   subdomain: string | null;
+  reachable: boolean | null;
 } {
   if (!activeTunnel) {
-    return { url: null, subdomain: null };
+    return { url: null, subdomain: null, reachable: null };
   }
-  return { url: activeTunnel.url, subdomain: activeTunnel.subdomain };
+  return {
+    url: activeTunnel.url,
+    subdomain: activeTunnel.subdomain,
+    reachable: activeTunnel.reachable,
+  };
 }
 
 function readSubdomainFromManifest(): string | undefined {
@@ -102,14 +107,27 @@ export async function startTunnel(
   return new Promise((resolve, reject) => {
     console.log(`[Tunnel] Starting tunnel for port ${port}...`);
 
-    const tunnelArgs = ["--yes", "@mcp-use/tunnel", String(port)];
+    const tunnelEntry = resolveTunnelEntry();
+    const passthroughArgs: string[] = [String(port)];
     if (resolvedSubdomain) {
-      tunnelArgs.push("--subdomain", resolvedSubdomain);
+      passthroughArgs.push("--subdomain", resolvedSubdomain);
       console.log(`[Tunnel] Reusing subdomain: ${resolvedSubdomain}`);
     }
-    const proc = spawn("npx", tunnelArgs, {
+
+    const cmd = tunnelEntry ? process.execPath : "npx";
+    const args = tunnelEntry
+      ? [tunnelEntry, ...passthroughArgs]
+      : ["--yes", "@mcp-use/tunnel", ...passthroughArgs];
+    if (!tunnelEntry) {
+      console.warn(
+        "[Tunnel] Could not resolve @mcp-use/tunnel; falling back to npx"
+      );
+    }
+    const proc = spawn(cmd, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      shell: process.platform === "win32",
+      // Direct node execution doesn't need a shell. npx on Windows still does
+      // to resolve the .cmd shim.
+      shell: !tunnelEntry && process.platform === "win32",
     });
 
     let resolved = false;
@@ -162,6 +180,23 @@ export async function startTunnel(
 
         console.log(`[Tunnel] Established: ${url}`);
         resolve({ url, subdomain: extractedSubdomain });
+
+        // Verify reachability without blocking the resolve. The URL is
+        // already a strong readiness signal (logged after bore connects and
+        // the subdomain is registered); the probe just confirms the public
+        // edge actually responds, exposed via getTunnelStatus().
+        probeReachability(url).then((reachable) => {
+          if (activeTunnel?.url === url) {
+            activeTunnel.reachable = reachable;
+            if (reachable) {
+              console.log(`[Tunnel] Reachable at ${url}`);
+            } else {
+              console.warn(
+                `[Tunnel] ${url} did not respond to HEAD within ${HEALTH_PROBE_TIMEOUT_MS}ms`
+              );
+            }
+          }
+        });
       }
     });
 

@@ -216,6 +216,18 @@ function runCommand(
   return { promise, process: proc };
 }
 
+// Resolve the bundled @mcp-use/tunnel entry so we can run it directly via
+// `node`, skipping the ~1–8s `npx --yes` spawn/download cost on every start.
+// Falls back to npx if resolution fails (e.g. broken install).
+function resolveTunnelEntry(): string | null {
+  try {
+    const localRequire = createRequire(import.meta.url);
+    return localRequire.resolve("@mcp-use/tunnel/tunnel.js");
+  } catch {
+    return null;
+  }
+}
+
 // Helper to start tunnel and get the URL
 async function startTunnel(
   port: number,
@@ -224,16 +236,31 @@ async function startTunnel(
   return new Promise((resolve, reject) => {
     console.log(chalk.gray(`Starting tunnel for port ${port}...`));
 
-    const tunnelArgs = ["--yes", "@mcp-use/tunnel", String(port)];
+    const tunnelEntry = resolveTunnelEntry();
+    const passthroughArgs: string[] = [String(port)];
 
     // Pass subdomain as CLI flag if provided
     if (subdomain) {
-      tunnelArgs.push("--subdomain", subdomain);
+      passthroughArgs.push("--subdomain", subdomain);
     }
 
-    const proc = spawn("npx", tunnelArgs, {
+    const cmd = tunnelEntry ? process.execPath : "npx";
+    const args = tunnelEntry
+      ? [tunnelEntry, ...passthroughArgs]
+      : ["--yes", "@mcp-use/tunnel", ...passthroughArgs];
+    if (!tunnelEntry) {
+      console.warn(
+        chalk.yellow(
+          "Could not resolve @mcp-use/tunnel; falling back to npx --yes"
+        )
+      );
+    }
+
+    const proc = spawn(cmd, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      shell: process.platform === "win32",
+      // Direct node execution doesn't need a shell. npx on Windows still does
+      // to resolve the .cmd shim.
+      shell: !tunnelEntry && process.platform === "win32",
     });
 
     let resolved = false;

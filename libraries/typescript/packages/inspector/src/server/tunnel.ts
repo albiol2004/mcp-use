@@ -1,14 +1,57 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 
 const TUNNEL_URL_REGEX = /https?:\/\/([a-z0-9-]+\.[a-z0-9.-]+)/i;
 const SETUP_TIMEOUT_MS = 30_000;
+const HEALTH_PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Send one HEAD request to `url` with a hard timeout. Resolves to true if any
+ * HTTP response (1xx–5xx) comes back — the tunnel is considered reachable as
+ * long as bore is forwarding TCP. Resolves to false on network errors,
+ * timeout, DNS failure, or TLS handshake failure.
+ *
+ * Why "any response counts": @mcp-use/tunnel uses bore (TCP forwarding). Once
+ * bore is connected to the upstream local server, it proxies whatever the
+ * local server returns — even a 404 / 405 / 500 proves the path is live.
+ * Network-level failures are the only deterministic "not reachable" signal.
+ */
+export async function probeReachability(
+  url: string,
+  timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS
+): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await fetch(url, { method: "HEAD", signal: controller.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Resolve the bundled @mcp-use/tunnel entry so we can run it directly via
+// `node`, skipping the ~1–8s `npx --yes` spawn/download cost on every start.
+// Falls back to npx if resolution fails (e.g. broken install).
+function resolveTunnelEntry(): string | null {
+  try {
+    const require = createRequire(import.meta.url);
+    return require.resolve("@mcp-use/tunnel/tunnel.js");
+  } catch {
+    return null;
+  }
+}
 
 interface TunnelState {
   url: string;
   subdomain: string;
   process: ChildProcess;
+  // null = probe not yet completed; true/false = result of last HEAD probe.
+  reachable: boolean | null;
 }
 
 let serverPort: number | null = null;
@@ -103,7 +146,12 @@ export async function startTunnel(
         resolved = true;
         clearTimeout(setupTimeout);
 
-        activeTunnel = { url, subdomain: extractedSubdomain, process: proc };
+        activeTunnel = {
+          url,
+          subdomain: extractedSubdomain,
+          process: proc,
+          reachable: null,
+        };
 
         proc.on("exit", () => {
           if (activeTunnel?.process === proc) {
